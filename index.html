@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Haven Energy - PCE Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    * { font-family: 'DM Sans', sans-serif; }
+    .mono { font-family: 'JetBrains Mono', monospace; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #1e293b; }
+    ::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+    .table-container { max-height: calc(100vh - 340px); overflow-y: auto; }
+    .sticky-header th { position: sticky; top: 0; background: #1e293b; z-index: 10; }
+    .dropdown { position: relative; display: inline-block; }
+    .dropdown-menu { display: none; position: absolute; top: 100%; left: 0; z-index: 50; min-width: 200px; max-height: 300px; overflow-y: auto; background: #1e293b; border: 1px solid #334155; border-radius: 8px; box-shadow: 0 10px 40px rgba(0,0,0,0.5); margin-top: 4px; }
+    .dropdown:hover .dropdown-menu { display: block; }
+    .checkbox-item { padding: 6px 12px; cursor: pointer; font-size: 12px; display: flex; align-items: center; gap: 8px; }
+    .checkbox-item:hover { background: #334155; }
+    .checkbox-item input { accent-color: #f97316; width: 16px; height: 16px; }
+    .filter-active { color: #f97316 !important; }
+    .upload-zone { border: 2px dashed #475569; border-radius: 12px; padding: 40px; text-align: center; transition: all 0.2s; }
+    .upload-zone:hover, .upload-zone.dragover { border-color: #f97316; background: rgba(249, 115, 22, 0.1); }
+    .badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spinner { animation: spin 1s linear infinite; }
+  </style>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen">
+  <div id="app"></div>
+
+  <script>
+    // Configuration - UPDATE THESE WITH YOUR SUPABASE DETAILS
+    const CONFIG = {
+      SUPABASE_URL: 'YOUR_SUPABASE_URL', // e.g., https://xxxxx.supabase.co
+      SUPABASE_ANON_KEY: 'YOUR_SUPABASE_ANON_KEY', // Your anon/public key
+      HUBSPOT_PORTAL_ID: '23929498'
+    };
+
+    // State
+    let DATA = { deals: [], sgipData: [] };
+    let state = {
+      tab: 'matched',
+      search: '',
+      sortBy: 'installDate',
+      sortDir: 'desc',
+      filters: {
+        permittingStatus: [],
+        inspectionStatus: [],
+        sgipStatus: [],
+        installer: [],
+        icfProgress: 'all'
+      },
+      loading: false,
+      syncing: false
+    };
+
+    // ICF Progress stages
+    const ICF_STAGES = [
+      { key: 'Not Started', label: 'Not Started', color: '#64748b' },
+      { key: 'Application Submitted', label: 'App Submitted', color: '#8b5cf6' },
+      { key: 'Reservation Confirmed', label: 'Reserved', color: '#3b82f6' },
+      { key: 'Install Complete Filed', label: 'ICF Filed', color: '#06b6d4' },
+      { key: 'ICF Approved', label: 'ICF Approved', color: '#10b981' },
+      { key: 'Payment Issued', label: 'Paid', color: '#22c55e' },
+      { key: 'Cancelled/Waitlist', label: 'Cancelled', color: '#ef4444' }
+    ];
+
+    // Utility functions
+    function getICFProgress(stage, status) {
+      if (!stage && !status) return 'Not Started';
+      const s = (stage || '').toLowerCase();
+      const st = (status || '').toLowerCase();
+      if (st.includes('cancel') || st.includes('waitlist')) return 'Cancelled/Waitlist';
+      if (s.includes('payment') || st.includes('paid') || st.includes('payment')) return 'Payment Issued';
+      if (s.includes('icf') && st.includes('approv')) return 'ICF Approved';
+      if (s.includes('icf') || s.includes('install complete')) return 'Install Complete Filed';
+      if (s.includes('reservation') || s.includes('reserved')) return 'Reservation Confirmed';
+      if (s.includes('application') || s.includes('submitted')) return 'Application Submitted';
+      return 'Not Started';
+    }
+
+    function formatDate(dateStr) {
+      if (!dateStr) return '';
+      const d = new Date(dateStr);
+      if (isNaN(d.getTime())) return '';
+      return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+
+    function daysSince(dateStr) {
+      if (!dateStr) return null;
+      const d = new Date(dateStr);
+      if (isNaN(d.getTime())) return null;
+      const diff = Date.now() - d.getTime();
+      return Math.floor(diff / (1000 * 60 * 60 * 24));
+    }
+
+    function normalizeAddress(addr) {
+      if (!addr) return '';
+      return addr.toLowerCase()
+        .replace(/[.,#\-\/\\]/g, ' ')
+        .replace(/\b(street|st|avenue|ave|road|rd|drive|dr|lane|ln|court|ct|boulevard|blvd|way|place|pl)\b/g, '')
+        .replace(/\b(north|south|east|west|n|s|e|w)\b/g, '')
+        .replace(/\b(apartment|apt|unit|suite|ste|#)\s*\w*/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function normalizeEmail(email) {
+      return (email || '').toLowerCase().trim();
+    }
+
+    // Data loading
+    async function loadFromSupabase() {
+      state.loading = true;
+      render();
+
+      try {
+        const response = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/deals_pce?select=*`, {
+          headers: {
+            'apikey': CONFIG.SUPABASE_ANON_KEY,
+            'Authorization': `Bearer ${CONFIG.SUPABASE_ANON_KEY}`
+          }
+        });
+
+        if (!response.ok) throw new Error('Failed to fetch from Supabase');
+        
+        const deals = await response.json();
+        DATA.deals = deals.map(d => ({
+          hubspotId: d.hubspot_id,
+          dealName: d.deal_name,
+          email: d.email,
+          installDate: d.installation_date,
+          permittingStatus: d.permitting_status,
+          ptoDate: d.pto_date,
+          inspectionStatus: d.inspection_status,
+          sgipStatusHubspot: d.sgip_status,
+          installer: d.installer,
+          attributedSource: d.attributed_source,
+          dealStage: d.deal_stage,
+          amount: d.amount
+        }));
+
+        console.log(`Loaded ${DATA.deals.length} PCE deals from Supabase`);
+      } catch (error) {
+        console.error('Failed to load from Supabase:', error);
+        alert('Failed to load data from Supabase. Check console for details.');
+      }
+
+      state.loading = false;
+      render();
+    }
+
+    async function triggerHubSpotSync() {
+      state.syncing = true;
+      render();
+
+      try {
+        const response = await fetch(`${CONFIG.SUPABASE_URL}/functions/v1/sync-hubspot-pce`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${CONFIG.SUPABASE_ANON_KEY}`,
+            'Content-Type': 'application/json'
+          }
+        });
+
+        const result = await response.json();
+        if (result.success) {
+          alert(`Synced ${result.deals_synced} PCE deals from HubSpot!`);
+          await loadFromSupabase();
+        } else {
+          throw new Error(result.error || 'Sync failed');
+        }
+      } catch (error) {
+        console.error('Sync error:', error);
+        alert('Sync failed: ' + error.message);
+      }
+
+      state.syncing = false;
+      render();
+    }
+
+    // SGIP CSV handling
+    function handleSGIPUpload(file) {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const text = e.target.result;
+        const lines = text.split('\n');
+        const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
+        
+        DATA.sgipData = [];
+        for (let i = 1; i < lines.length; i++) {
+          if (!lines[i].trim()) continue;
+          const values = lines[i].match(/(".*?"|[^,]+)/g) || [];
+          const row = {};
+          headers.forEach((h, idx) => {
+            row[h] = (values[idx] || '').replace(/^"|"$/g, '').trim();
+          });
+          DATA.sgipData.push(row);
+        }
+
+        console.log(`Loaded ${DATA.sgipData.length} SGIP records`);
+        matchData();
+        closeUploadModal();
+        render();
+      };
+      reader.readAsText(file);
+    }
+
+    function matchData() {
+      // Build SGIP lookup by email and address
+      const sgipByEmail = {};
+      const sgipByAddress = {};
+
+      DATA.sgipData.forEach(sgip => {
+        const email = normalizeEmail(sgip['Host Customer Email']);
+        const address = normalizeAddress(sgip['Site Address']);
+        if (email) sgipByEmail[email] = sgip;
+        if (address) sgipByAddress[address] = sgip;
+      });
+
+      // Match deals with SGIP data
+      DATA.deals.forEach(deal => {
+        const email = normalizeEmail(deal.email);
+        let sgip = sgipByEmail[email];
+        let matchMethod = 'email';
+
+        if (!sgip && deal.address) {
+          const addr = normalizeAddress(deal.address);
+          sgip = sgipByAddress[addr];
+          matchMethod = 'address';
+        }
+
+        if (sgip) {
+          deal.matched = true;
+          deal.matchMethod = matchMethod;
+          deal.applicationCode = sgip['Application Code'] || '';
+          deal.sgipStage = sgip['Stage'] || '';
+          deal.sgipStatus = sgip['Status'] || '';
+          deal.icfProgress = getICFProgress(sgip['Stage'], sgip['Status']);
+          deal.finalIncentive = sgip['Final Incentive (ICF)'] || '';
+          deal.currentIncentive = sgip['Current Incentive ($)'] || '';
+          deal.nextDueDate = sgip['Next Due Date'] || '';
+          deal.reservationExpDate = sgip['Reservation Expiration Date'] || '';
+          deal.siteAddress = sgip['Site Address'] || '';
+          deal.utility = sgip['Electric Utility'] || '';
+        } else {
+          deal.matched = false;
+          deal.icfProgress = 'Not Started';
+        }
+      });
+    }
+
+    // Filtering and sorting
+    function getFilteredData() {
+      const isMatched = state.tab === 'matched';
+      let filtered = DATA.deals.filter(d => isMatched ? d.matched : !d.matched);
+
+      // Search
+      if (state.search) {
+        const s = state.search.toLowerCase();
+        filtered = filtered.filter(d => 
+          (d.dealName || '').toLowerCase().includes(s) ||
+          (d.email || '').toLowerCase().includes(s) ||
+          (d.applicationCode || '').toLowerCase().includes(s) ||
+          (d.installer || '').toLowerCase().includes(s) ||
+          (d.siteAddress || '').toLowerCase().includes(s)
+        );
+      }
+
+      // Multi-select filters
+      if (state.filters.permittingStatus.length > 0) {
+        filtered = filtered.filter(d => state.filters.permittingStatus.includes(d.permittingStatus || '(blank)'));
+      }
+      if (state.filters.inspectionStatus.length > 0) {
+        filtered = filtered.filter(d => state.filters.inspectionStatus.includes(d.inspectionStatus || '(blank)'));
+      }
+      if (state.filters.sgipStatus.length > 0) {
+        filtered = filtered.filter(d => state.filters.sgipStatus.includes(d.sgipStatusHubspot || '(blank)'));
+      }
+      if (state.filters.installer.length > 0) {
+        filtered = filtered.filter(d => state.filters.installer.includes(d.installer || '(blank)'));
+      }
+      if (state.filters.icfProgress !== 'all') {
+        filtered = filtered.filter(d => d.icfProgress === state.filters.icfProgress);
+      }
+
+      // Sort
+      filtered.sort((a, b) => {
+        let aVal, bVal;
+        switch (state.sortBy) {
+          case 'name':
+            aVal = (a.dealName || '').toLowerCase();
+            bVal = (b.dealName || '').toLowerCase();
+            break;
+          case 'installDate':
+            aVal = a.installDate ? new Date(a.installDate).getTime() : 0;
+            bVal = b.installDate ? new Date(b.installDate).getTime() : 0;
+            break;
+          case 'daysSinceInstall':
+            aVal = daysSince(a.installDate) || 0;
+            bVal = daysSince(b.installDate) || 0;
+            break;
+          case 'nextDueDate':
+            aVal = a.nextDueDate ? new Date(a.nextDueDate).getTime() : Infinity;
+            bVal = b.nextDueDate ? new Date(b.nextDueDate).getTime() : Infinity;
+            break;
+          default:
+            aVal = a[state.sortBy] || '';
+            bVal = b[state.sortBy] || '';
+        }
+        if (aVal < bVal) return state.sortDir === 'asc' ? -1 : 1;
+        if (aVal > bVal) return state.sortDir === 'asc' ? 1 : -1;
+        return 0;
+      });
+
+      return filtered;
+    }
+
+    function getUniqueValues(field) {
+      const values = new Set();
+      DATA.deals.forEach(d => values.add(d[field] || '(blank)'));
+      return Array.from(values).sort();
+    }
+
+    function hasActiveFilters() {
+      return state.search || 
+        state.filters.permittingStatus.length > 0 ||
+        state.filters.inspectionStatus.length > 0 ||
+        state.filters.sgipStatus.length > 0 ||
+        state.filters.installer.length > 0 ||
+        state.filters.icfProgress !== 'all';
+    }
+
+    // UI Actions
+    function setTab(tab) {
+      state.tab = tab;
+      render();
+    }
+
+    function setSort(field) {
+      if (state.sortBy === field) {
+        state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        state.sortBy = field;
+        state.sortDir = 'desc';
+      }
+      render();
+    }
+
+    function setFilter(field, value) {
+      state.filters[field] = value;
+      render();
+    }
+
+    function toggleMultiFilter(field, value) {
+      const arr = state.filters[field];
+      const idx = arr.indexOf(value);
+      if (idx >= 0) {
+        arr.splice(idx, 1);
+      } else {
+        arr.push(value);
+      }
+      render();
+    }
+
+    function clearFilters() {
+      state.search = '';
+      state.filters = {
+        permittingStatus: [],
+        inspectionStatus: [],
+        sgipStatus: [],
+        installer: [],
+        icfProgress: 'all'
+      };
+      render();
+    }
+
+    function updateSearch(value) {
+      state.search = value;
+      render();
+    }
+
+    function openHubSpot(dealId) {
+      window.open(`https://app.hubspot.com/contacts/${CONFIG.HUBSPOT_PORTAL_ID}/deal/${dealId}`, '_blank');
+    }
+
+    // Upload Modal
+    let uploadModalOpen = false;
+
+    function openUploadModal() {
+      uploadModalOpen = true;
+      render();
+    }
+
+    function closeUploadModal() {
+      uploadModalOpen = false;
+      render();
+    }
+
+    // Render
+    function render() {
+      const app = document.getElementById('app');
+      const filtered = getFilteredData();
+      const matchedCount = DATA.deals.filter(d => d.matched).length;
+      const unmatchedCount = DATA.deals.filter(d => !d.matched).length;
+
+      // Get unique values for filters
+      const permittingValues = getUniqueValues('permittingStatus');
+      const inspectionValues = getUniqueValues('inspectionStatus');
+      const sgipValues = getUniqueValues('sgipStatusHubspot');
+      const installerValues = getUniqueValues('installer');
+
+      // ICF Progress counts (for matched tab)
+      const stageCounts = {};
+      DATA.deals.filter(d => d.matched).forEach(d => {
+        stageCounts[d.icfProgress] = (stageCounts[d.icfProgress] || 0) + 1;
+      });
+      const icfOpts = ICF_STAGES.map(s => [s.key, stageCounts[s.key] || 0]).filter(([k, c]) => c > 0);
+      const activeStages = ICF_STAGES.filter(s => stageCounts[s.key] > 0);
+
+      app.innerHTML = `
+        <div class="p-6">
+          <!-- Header -->
+          <div class="flex items-center justify-between mb-6">
+            <div>
+              <h1 class="text-2xl font-bold text-orange-400">PCE Dashboard</h1>
+              <p class="text-slate-400 text-sm">Peninsula Clean Energy Partner Projects</p>
+            </div>
+            <div class="flex gap-3">
+              <button onclick="triggerHubSpotSync()" class="px-4 py-2 bg-orange-600 hover:bg-orange-500 rounded-lg font-medium flex items-center gap-2 ${state.syncing ? 'opacity-50 cursor-not-allowed' : ''}">
+                ${state.syncing ? '<span class="spinner">⟳</span> Syncing...' : '⟳ Sync HubSpot'}
+              </button>
+              <button onclick="openUploadModal()" class="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded-lg font-medium">
+                📤 Upload SGIP
+              </button>
+            </div>
+          </div>
+
+          <!-- Stats -->
+          <div class="grid grid-cols-4 gap-4 mb-6">
+            <div class="bg-slate-800/50 rounded-lg p-4 border border-slate-700/50">
+              <div class="text-3xl font-bold text-orange-400">${DATA.deals.length}</div>
+              <div class="text-sm text-slate-400">Total PCE Deals</div>
+            </div>
+            <div class="bg-slate-800/50 rounded-lg p-4 border border-slate-700/50">
+              <div class="text-3xl font-bold text-emerald-400">${matchedCount}</div>
+              <div class="text-sm text-slate-400">Matched w/ SGIP</div>
+            </div>
+            <div class="bg-slate-800/50 rounded-lg p-4 border border-slate-700/50">
+              <div class="text-3xl font-bold text-amber-400">${unmatchedCount}</div>
+              <div class="text-sm text-slate-400">Pending Match</div>
+            </div>
+            <div class="bg-slate-800/50 rounded-lg p-4 border border-slate-700/50">
+              <div class="text-3xl font-bold text-cyan-400">${DATA.sgipData.length}</div>
+              <div class="text-sm text-slate-400">SGIP Records</div>
+            </div>
+          </div>
+
+          <!-- Tabs -->
+          <div class="flex gap-2 mb-4">
+            <button onclick="setTab('matched')" class="px-4 py-2 rounded-lg font-medium ${state.tab === 'matched' ? 'bg-orange-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}">
+              Matched (${matchedCount})
+            </button>
+            <button onclick="setTab('unmatched')" class="px-4 py-2 rounded-lg font-medium ${state.tab === 'unmatched' ? 'bg-orange-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}">
+              HubSpot without SGIP (${unmatchedCount})
+            </button>
+          </div>
+
+          ${state.tab === 'matched' && activeStages.length > 0 ? `
+            <div class="bg-slate-800/50 rounded-lg p-3 border border-slate-700/50 mb-4">
+              <div class="flex rounded overflow-hidden h-6 bg-slate-900">
+                ${activeStages.map(s => {
+                  const cnt = stageCounts[s.key] || 0;
+                  const pct = (cnt / matchedCount) * 100;
+                  return pct < 0.5 ? '' : `<div style="width:${pct}%;background:${s.color};min-width:18px" class="flex items-center justify-center text-white text-xs font-bold">${cnt}</div>`;
+                }).join('')}
+              </div>
+              <div class="flex flex-wrap gap-2 mt-2">
+                ${activeStages.map(s => `<span class="flex items-center gap-1 text-xs"><span class="w-2 h-2 rounded-full" style="background:${s.color}"></span><span class="text-slate-500">${s.label}</span></span>`).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          <!-- Filters -->
+          <div class="flex flex-wrap gap-3 mb-4 items-center">
+            <input type="text" placeholder="Search customer, code, email, installer..." 
+              class="flex-1 min-w-[250px] max-w-md px-4 py-2 rounded-lg bg-slate-800 border border-slate-700 text-sm" 
+              value="${state.search}" oninput="updateSearch(this.value)">
+            
+            ${state.tab === 'matched' ? `
+              <select class="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-sm" onchange="setFilter('icfProgress', this.value)">
+                <option value="all" ${state.filters.icfProgress === 'all' ? 'selected' : ''}>All ICF Stages</option>
+                ${icfOpts.map(([val, cnt]) => `<option value="${val}" ${state.filters.icfProgress === val ? 'selected' : ''}>${val} (${cnt})</option>`).join('')}
+              </select>
+            ` : ''}
+
+            <!-- Multi-select filter dropdowns -->
+            <div class="dropdown">
+              <button class="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-sm ${state.filters.permittingStatus.length ? 'filter-active' : ''}">
+                Permit ▾ ${state.filters.permittingStatus.length ? `(${state.filters.permittingStatus.length})` : ''}
+              </button>
+              <div class="dropdown-menu">
+                ${permittingValues.map(v => `
+                  <label class="checkbox-item">
+                    <input type="checkbox" ${state.filters.permittingStatus.includes(v) ? 'checked' : ''} onchange="toggleMultiFilter('permittingStatus', '${v.replace(/'/g, "\\'")}')">
+                    <span>${v}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="dropdown">
+              <button class="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-sm ${state.filters.inspectionStatus.length ? 'filter-active' : ''}">
+                Inspection ▾ ${state.filters.inspectionStatus.length ? `(${state.filters.inspectionStatus.length})` : ''}
+              </button>
+              <div class="dropdown-menu">
+                ${inspectionValues.map(v => `
+                  <label class="checkbox-item">
+                    <input type="checkbox" ${state.filters.inspectionStatus.includes(v) ? 'checked' : ''} onchange="toggleMultiFilter('inspectionStatus', '${v.replace(/'/g, "\\'")}')">
+                    <span>${v}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="dropdown">
+              <button class="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-sm ${state.filters.installer.length ? 'filter-active' : ''}">
+                Installer ▾ ${state.filters.installer.length ? `(${state.filters.installer.length})` : ''}
+              </button>
+              <div class="dropdown-menu">
+                ${installerValues.map(v => `
+                  <label class="checkbox-item">
+                    <input type="checkbox" ${state.filters.installer.includes(v) ? 'checked' : ''} onchange="toggleMultiFilter('installer', '${v.replace(/'/g, "\\'")}')">
+                    <span>${v}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            ${hasActiveFilters() ? `<button onclick="clearFilters()" class="px-4 py-2 bg-red-600 hover:bg-red-500 rounded-lg text-sm font-medium">✕ Clear Filters</button>` : ''}
+          </div>
+
+          <!-- Table -->
+          <div class="bg-slate-800/50 rounded-lg border border-slate-700/50 overflow-hidden">
+            <div class="px-3 py-2 border-b border-slate-700/50 text-sm">
+              <span class="font-semibold">${filtered.length}</span> deals ${hasActiveFilters() ? '<span class="text-orange-400">(filtered)</span>' : ''} 
+              <span class="text-slate-500 text-xs ml-2">• Click customer name to open in HubSpot</span>
+            </div>
+            <div class="table-container overflow-x-auto">
+              <table class="w-full text-sm">
+                <thead class="sticky-header">
+                  <tr>
+                    <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase cursor-pointer hover:text-orange-400" onclick="setSort('name')">Customer ${state.sortBy === 'name' ? (state.sortDir === 'asc' ? '↑' : '↓') : ''}</th>
+                    <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase cursor-pointer hover:text-orange-400" onclick="setSort('installDate')">Install Date ${state.sortBy === 'installDate' ? (state.sortDir === 'asc' ? '↑' : '↓') : ''}</th>
+                    <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Permit</th>
+                    <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Inspection</th>
+                    <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">PTO</th>
+                    ${state.tab === 'matched' ? `
+                      <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">App Code</th>
+                      <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">ICF Progress</th>
+                      <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase cursor-pointer hover:text-orange-400" onclick="setSort('nextDueDate')">Next Due ${state.sortBy === 'nextDueDate' ? (state.sortDir === 'asc' ? '↑' : '↓') : ''}</th>
+                      <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Incentive</th>
+                    ` : ''}
+                    <th class="px-2 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Installer</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered.length === 0 ? `
+                    <tr><td colspan="10" class="px-4 py-8 text-center text-slate-500">
+                      ${state.loading ? 'Loading...' : DATA.deals.length === 0 ? 'Click "Sync HubSpot" to load PCE deals' : 'No deals match your filters'}
+                    </td></tr>
+                  ` : filtered.map(d => `
+                    <tr class="border-t border-slate-700/30 hover:bg-slate-800/50">
+                      <td class="px-2 py-2">
+                        <a href="#" onclick="openHubSpot('${d.hubspotId}'); return false;" class="text-orange-400 hover:text-orange-300 hover:underline font-medium">
+                          ${d.dealName || 'Unknown'}
+                        </a>
+                        ${d.matchMethod === 'address' ? '<span class="badge bg-slate-700 text-slate-300 ml-1">addr</span>' : ''}
+                      </td>
+                      <td class="px-2 py-2 mono text-xs">${formatDate(d.installDate) || '<span class="text-slate-600">—</span>'}</td>
+                      <td class="px-2 py-2"><span class="badge ${getStatusBadge(d.permittingStatus)}">${d.permittingStatus || '—'}</span></td>
+                      <td class="px-2 py-2"><span class="badge ${getStatusBadge(d.inspectionStatus)}">${d.inspectionStatus || '—'}</span></td>
+                      <td class="px-2 py-2 mono text-xs">${formatDate(d.ptoDate) || '<span class="text-slate-600">—</span>'}</td>
+                      ${state.tab === 'matched' ? `
+                        <td class="px-2 py-2 mono text-xs">${d.applicationCode || '—'}</td>
+                        <td class="px-2 py-2"><span class="badge" style="background:${ICF_STAGES.find(s => s.key === d.icfProgress)?.color || '#64748b'}">${d.icfProgress || '—'}</span></td>
+                        <td class="px-2 py-2 mono text-xs">${formatDate(d.nextDueDate) || '<span class="text-slate-600">—</span>'}</td>
+                        <td class="px-2 py-2 mono text-xs">${d.currentIncentive ? '$' + parseFloat(d.currentIncentive).toLocaleString() : '—'}</td>
+                      ` : ''}
+                      <td class="px-2 py-2 text-xs">${d.installer || '—'}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        ${uploadModalOpen ? `
+          <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50" onclick="closeUploadModal()">
+            <div class="bg-slate-800 rounded-xl p-6 max-w-lg w-full mx-4" onclick="event.stopPropagation()">
+              <div class="flex justify-between items-center mb-4">
+                <h2 class="text-xl font-bold">Upload SGIP Data</h2>
+                <button onclick="closeUploadModal()" class="text-slate-400 hover:text-white text-2xl">×</button>
+              </div>
+              <div class="upload-zone" id="uploadZone" 
+                ondragover="event.preventDefault(); this.classList.add('dragover')"
+                ondragleave="this.classList.remove('dragover')"
+                ondrop="event.preventDefault(); this.classList.remove('dragover'); handleSGIPUpload(event.dataTransfer.files[0])">
+                <div class="text-4xl mb-2">📄</div>
+                <div class="text-lg font-medium">Drop SGIP CSV here</div>
+                <div class="text-slate-400 text-sm mt-1">or click to browse</div>
+                <input type="file" accept=".csv" class="hidden" id="fileInput" onchange="handleSGIPUpload(this.files[0])">
+              </div>
+              <button onclick="document.getElementById('fileInput').click()" class="mt-4 w-full py-3 bg-orange-600 hover:bg-orange-500 rounded-lg font-medium">
+                Choose File
+              </button>
+            </div>
+          </div>
+        ` : ''}
+      `;
+    }
+
+    function getStatusBadge(status) {
+      if (!status) return 'bg-slate-700 text-slate-400';
+      const s = status.toLowerCase();
+      if (s.includes('complete') || s.includes('approved') || s.includes('passed')) return 'bg-emerald-600/30 text-emerald-400';
+      if (s.includes('pending') || s.includes('submitted') || s.includes('progress')) return 'bg-amber-600/30 text-amber-400';
+      if (s.includes('fail') || s.includes('reject') || s.includes('cancel')) return 'bg-red-600/30 text-red-400';
+      return 'bg-slate-700 text-slate-300';
+    }
+
+    // Initialize
+    render();
+    loadFromSupabase();
+  </script>
+</body>
+</html>
